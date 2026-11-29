@@ -23,7 +23,12 @@ under the permissions shown on the mod page.
 ## What the plugin does
 - keeps per-NPC values of the mod in the SKSE co-save (cooldowns, weariness...);
 - the Papyrus functions of the script `AML_Native` (`GetValue`, `SetValue`, `SetRoll`, `OpenUI`...);
-- the bridge to the interaction menu page shown with PrismaUI.
+- the bridge to the interaction menu page shown with PrismaUI;
+- the menu's subjects worked out natively, and what the scripts need to know about a person read in one go (0.14.77 to 0.14.88);
+- the reasons of the "Revised" relationship system (why a person thinks what they think of you, axis, value, end), kept in a
+  record of their own in the co-save (`RSNS`, 0.14.90).
+
+This source matches the DLL of Bonds of Skyrim 0.14.93.
 
 ## How to build (Windows)
 1. Install Visual Studio 2022 (or its Build Tools) with "Desktop development with C++".
