@@ -43,6 +43,7 @@
 #include <unordered_map>
 #include <filesystem>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -58,6 +59,7 @@ namespace
 	std::mutex g_lock;
 	std::unordered_map<RE::FormID, Values> g_data;
 
+	constexpr std::size_t kMaxReasons = 16;  // 0.14.90 : raisons par PNJ
 	// 0.14.90 : les raisons d'un PNJ (voir AddReason plus bas)
 	struct Reason
 	{
@@ -69,12 +71,17 @@ namespace
 		float end = 0.0f;  // 0 = pour toujours
 	};
 	std::unordered_map<RE::FormID, std::vector<Reason>> g_reasons;
+	// 0.14.98 : le bouche a oreille. Ce qu'une personne a entendu dire, garde par sa base (TESNPC : ses liens du jeu sont entre bases),
+	// et verse dans ses raisons la premiere fois qu'on la regarde (Opinion, TopReasons) : rien ne cherche les PNJ hors de vue.
+	std::unordered_map<RE::FormID, std::vector<Reason>> g_heard;
 
 	constexpr std::uint32_t kUniqueId = 'AMLS';
 	constexpr std::uint32_t kRecord = 'DATA';
 	constexpr std::uint32_t kVersion = 1;
 	constexpr std::uint32_t kReasonRecord = 'RSNS';  // 0.14.90 ; une DLL plus ancienne l'ignore (enregistrement inconnu)
 	constexpr std::uint32_t kReasonVersion = 1;
+	constexpr std::uint32_t kHeardRecord = 'HEAR';  // 0.14.98 ; une DLL plus ancienne l'ignore
+	constexpr std::uint32_t kHeardVersion = 1;
 
 	// ---------------------------------------------------------------- le menu (PrismaUI)
 
@@ -89,6 +96,8 @@ namespace
 	std::atomic<RE::FormID> g_waitingFor{ 0 };
 	std::atomic<long long> g_pressAtMs{ 0 };  // 0.14.82: when the DLL saw the last G (Papyrus logs how long the hold took after it)
 	void LoadTable();  // 0.14.77, further down
+	void RegisterWitness();  // 0.14.97, further down (Relations V2 step 6)
+	void ResetCrimes();      // 0.14.101, further down (the player's crime counts at each load)
 
 	long long NowMs()
 	{
@@ -107,8 +116,100 @@ namespace
 		});
 	}
 
+	// ---------------------------------------------------------------- 0.14.102 : le menu Scaleform a la place de la page PrismaUI
+	// Sa demande du 30/11 (prototype 0.3 vu en jeu) : brancher le menu natif sur les vrais sujets. Il reste une DLL a part
+	// (BondsOfSkyrim_NativeMenu.dll) ; les deux se parlent par la messagerie de SKSE. Le menu natif dit bonjour au chargement
+	// (avec UseForBonds de son INI) ; ensuite Bonds lui envoie exactement le texte qu'il enverrait a la page (amlOpen / amlAppend), et il
+	// renvoie le numero du sujet choisi ou la fermeture. Sans lui, ou avec UseForBonds = 0 : la page PrismaUI, comme avant.
+	constexpr auto          kNativePlugin = "BondsOfSkyrim_NativeMenu";
+	constexpr std::uint32_t kNmHello = 0x424E4849;      // BNHI  menu natif -> Bonds : "1" = a utiliser pour Bonds
+	constexpr std::uint32_t kNmOpen = 0x424E4F50;       // BNOP  Bonds -> menu natif : ouvrir ou remplir (texte du menu)
+	constexpr std::uint32_t kNmAppend = 0x424E4150;     // BNAP  Bonds -> menu natif : lignes des addons
+	constexpr std::uint32_t kNmClose = 0x424E434C;      // BNCL  Bonds -> menu natif : fermer
+	constexpr std::uint32_t kNmAct = 0x424E4143;        // BNAC  menu natif -> Bonds : numero du sujet choisi
+	constexpr std::uint32_t kNmUserClose = 0x424E5858;  // BNXX  menu natif -> Bonds : ferme par le joueur (Echap, G)
+	constexpr std::uint32_t kNmGone = 0x424E474E;       // BNGN  menu natif -> Bonds : plus a l'ecran
+	constexpr std::uint32_t kNmKey = 0x424E4B59;        // BNKY  menu natif -> Bonds : nouvelle touche du menu (comme « Menu key » du MCM)
+	void SetValue(RE::StaticFunctionTag*, RE::Actor* a_actor, std::string a_key, float a_value);  // plus bas
+	std::atomic_bool        g_native{ false };
+	std::atomic_bool        g_nativeShown{ false };
+	float                   PlayerValue(const char* a_key, float a_default);  // plus bas
+
+	void NativeSend(std::uint32_t a_type, const std::string& a_data)
+	{
+		if (const auto m = SKSE::GetMessagingInterface()) {
+			m->Dispatch(a_type, const_cast<char*>(a_data.c_str()), static_cast<std::uint32_t>(a_data.size() + 1), kNativePlugin);
+		}
+	}
+
+	// le texte du menu, precede de la touche qui ferme (G de Bonds) et de la pause choisie au MCM
+	void NativeOpen(const std::string& a_data, bool a_pause)
+	{
+		g_nativeShown = true;
+		const auto key = static_cast<int>(PlayerValue("menukey", 34.0f));
+		NativeSend(kNmOpen, "K|" + std::to_string(key) + "\nP|" + (a_pause ? "1" : "0") + "\n" + a_data);
+	}
+
+	bool ViewShown()
+	{
+		if (g_native.load()) {
+			return g_nativeShown.load();
+		}
+		return g_prisma && g_view && !g_prisma->IsHidden(g_view);
+	}
+
+	void OnNativeMessage(SKSE::MessagingInterface::Message* a_msg)
+	{
+		if (!a_msg) {
+			return;
+		}
+		const std::string text = a_msg->data && a_msg->dataLen ? std::string(static_cast<const char*>(a_msg->data)) : std::string();
+		switch (a_msg->type) {
+		case kNmHello:
+			g_native = text == "1";
+			logger::info("menu natif : {}", g_native.load() ? "utilise a la place de PrismaUI" : "present, mais UseForBonds = 0 (PrismaUI)");
+			break;
+		case kNmAct:
+			g_nativeShown = false;
+			g_waiting = false;
+			logger::info("le menu natif choisit : {}", text);
+			SendModEvent("act", static_cast<float>(std::atoi(text.c_str())));
+			break;
+		case kNmUserClose:
+			g_closeCount++;
+			g_closedAtMs = NowMs();
+			g_waiting = false;
+			g_nativeShown = false;
+			SendModEvent("close", 0.0f);
+			break;
+		case kNmGone:
+			g_nativeShown = false;
+			break;
+		case kNmKey:
+			{
+				// sa demande du 30/11 : changer la touche en jeu depuis le menu ; gardee comme le MCM la garde, puis le script la reprend (Register)
+				const int key = std::atoi(text.c_str());
+				const auto player = RE::PlayerCharacter::GetSingleton();
+				if (key > 0 && key < 0x100 && player) {
+					SetValue(nullptr, player, "menuKey", static_cast<float>(key));
+					logger::info("menu natif : nouvelle touche du menu 0x{:02X}", key);
+					SendModEvent("menukey", static_cast<float>(key));
+				}
+				break;
+			}
+		default:
+			break;
+		}
+	}
+
 	void CloseView()
 	{
+		if (g_native.load()) {
+			if (g_nativeShown.exchange(false)) {
+				NativeSend(kNmClose, "");
+			}
+			return;
+		}
 		if (!g_prisma || !g_view) {
 			return;
 		}
@@ -177,6 +278,9 @@ namespace
 
 	bool UIReady(RE::StaticFunctionTag*)
 	{
+		if (g_native.load()) {
+			return true;  // 0.14.102 : le menu Scaleform, meme sans PrismaUI
+		}
 		return g_prisma && g_view && g_domReady && g_prisma->IsValid(g_view);
 	}
 
@@ -221,7 +325,7 @@ namespace
 				return "U|99|" + g_customStyle + "\n";
 			}
 		}
-		return "U|" + std::to_string(std::clamp(style, 0, 48)) + "\n";
+		return "U|" + std::to_string(std::clamp(style, 0, 63)) + "\n";
 	}
 
 	// 0.14.81: the same line for Player Interaction's menu (AMLS_Solo sends it before its own data): one look for both menus
@@ -263,6 +367,15 @@ namespace
 		std::string name = a_actor->GetDisplayFullName() ? a_actor->GetDisplayFullName() : "";
 		name.erase(std::remove(name.begin(), name.end(), '|'), name.end());
 		const std::string data = StyleLine() + "N|" + name + "|||0||0|0\nC|wait|One moment...|" + name + " is thinking. G: never mind.\n";
+		if (g_native.load()) {
+			// 0.14.102 : le menu natif prend les touches tout de suite (G l'annule, comme la page)
+			NativeOpen(data, PlayerValue("menupause", 0.0f) == 1.0f);
+			g_waiting = true;
+			g_waitingFor = a_actor->GetFormID();
+			g_closeAtPress = g_closeCount.load();
+			logger::info("G : menu d'attente (natif) pour {:08X}", a_actor->GetFormID());
+			return;
+		}
 		g_prisma->Show(g_view);
 		// 0.14.80 (his test of 28/11: "it holds me in place while the NPCs move", and the pause is not immersive): the waiting menu no longer
 		// takes the controls; you can still move and look. The menu takes them when it is filled (OpenUI). With the MCM's pause, as before.
@@ -284,9 +397,9 @@ namespace
 			if (!a_event || !UIReady(nullptr)) {
 				return RE::BSEventNotifyControl::kContinue;
 			}
-			if (!g_prisma->IsHidden(g_view)) {
-				// 0.14.80: the waiting menu without the controls: G again gives up
-				if (g_waiting.load() && !g_prisma->HasFocus(g_view)) {
+			if (ViewShown()) {
+				// 0.14.80: the waiting menu without the controls: G again gives up (0.14.102: the native menu sees G itself)
+				if (!g_native.load() && g_waiting.load() && !g_prisma->HasFocus(g_view)) {
 					for (auto e = *a_event; e; e = e->next) {
 						const auto b = e->AsButtonEvent();
 						if (b && b->IsDown() && b->GetDevice() == RE::INPUT_DEVICE::kKeyboard &&
@@ -324,6 +437,12 @@ namespace
 				if (!actor || !player || actor == player || actor->IsDead() || actor->GetPosition().GetDistance(player->GetPosition()) > 512.0f) {
 					return RE::BSEventNotifyControl::kContinue;      // Papyrus says why ("Look at someone first", "Get closer")
 				}
+				// 0.14.152 (his test of 08/12: G on his horse showed "aerolf's Horse - One moment...", and Player Interaction's Farm only came
+				// once he had looked away): an animal or a creature is not for this menu (Papyrus lets it go since 0.14.145), so no waiting menu
+				const auto race = actor->GetRace();
+				if (!race || !race->HasKeywordString("ActorTypeNPC")) {
+					return RE::BSEventNotifyControl::kContinue;
+				}
 				ShowWaiting(actor);
 				return RE::BSEventNotifyControl::kContinue;
 			}
@@ -346,7 +465,7 @@ namespace
 		}
 	}
 	int CloseCountAtPress(RE::StaticFunctionTag*) { return g_closeAtPress.load(); }
-	bool WaitingShown(RE::StaticFunctionTag*) { return g_waiting.load() && UIReady(nullptr) && !g_prisma->IsHidden(g_view); }
+	bool WaitingShown(RE::StaticFunctionTag*) { return g_waiting.load() && UIReady(nullptr) && ViewShown(); }
 	// the person the waiting menu is for (the crosshair may be gone once the menu has the focus)
 	RE::Actor* WaitingFor(RE::StaticFunctionTag*) { return g_waitingFor ? RE::TESForm::LookupByID<RE::Actor>(g_waitingFor.load()) : nullptr; }
 
@@ -356,9 +475,13 @@ namespace
 			return;
 		}
 		g_waiting = false;
+		const std::string data = StyleLine() + a_data;               // 0.14.78
+		if (g_native.load()) {
+			NativeOpen(data, a_pause);                                // 0.14.102
+			return;
+		}
 		g_prisma->Show(g_view);
 		g_prisma->Focus(g_view, a_pause);
-		const std::string data = StyleLine() + a_data;               // 0.14.78
 		g_prisma->InteropCall(g_view, "amlOpen", data.c_str());
 	}
 
@@ -366,7 +489,11 @@ namespace
 	// lines (Estate, Business, the stall, Secrets) are added to the open page afterwards. Nothing if the page is closed or still waiting.
 	void AppendUI(RE::StaticFunctionTag*, std::string a_data)
 	{
-		if (!UIReady(nullptr) || g_waiting.load() || g_prisma->IsHidden(g_view) || a_data.empty()) {
+		if (!UIReady(nullptr) || g_waiting.load() || !ViewShown() || a_data.empty()) {
+			return;
+		}
+		if (g_native.load()) {
+			NativeSend(kNmAppend, a_data);                           // 0.14.102
 			return;
 		}
 		g_prisma->InteropCall(g_view, "amlAppend", a_data.c_str());
@@ -383,6 +510,10 @@ namespace
 		if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
 			CreateView();
 			LoadTable();                                             // 0.14.77
+			RegisterWitness();                                       // 0.14.97
+		}
+		if (a_msg->type == SKSE::MessagingInterface::kPostLoadGame || a_msg->type == SKSE::MessagingInterface::kNewGame) {
+			ResetCrimes();                                           // 0.14.101
 		}
 		if (a_msg->type == SKSE::MessagingInterface::kInputLoaded) {   // 0.14.76: G seen here, not only by Papyrus
 			if (const auto input = RE::BSInputDeviceManager::GetSingleton()) {
@@ -557,8 +688,6 @@ namespace
 	// toujours). Une raison qui s'efface (fade) perd sa valeur peu a peu jusqu'a sa fin ; sinon elle reste entiere jusqu'a sa fin.
 	// Le lien ne s'use pas avec le temps : seules les raisons datees passent. 16 raisons au plus par PNJ (les plus faibles partent).
 
-	constexpr std::size_t kMaxReasons = 16;
-
 	float ReasonNow(const Reason& r, float a_now)
 	{
 		if (r.end <= 0.0f) {
@@ -578,6 +707,34 @@ namespace
 	void DropExpired(std::vector<Reason>& a_list, float a_now)
 	{
 		std::erase_if(a_list, [a_now](const Reason& r) { return r.end > 0.0f && a_now >= r.end; });
+	}
+
+	// 0.14.98, sans verrou (l'appelant le tient) : ce que la personne a entendu dire entre dans ses raisons (le plus fort par sorte)
+	void MergeHeard(RE::Actor* a_actor, float a_now)
+	{
+		const auto base = a_actor ? a_actor->GetActorBase() : nullptr;
+		if (!base) {
+			return;
+		}
+		const auto it = g_heard.find(base->GetFormID());
+		if (it == g_heard.end()) {
+			return;
+		}
+		auto& list = g_reasons[a_actor->GetFormID()];
+		for (const auto& h : it->second) {
+			if (h.end > 0.0f && a_now >= h.end) {
+				continue;
+			}
+			const auto jt = std::find_if(list.begin(), list.end(), [&h](const Reason& x) { return x.type == h.type; });
+			if (jt != list.end()) {
+				if (std::abs(h.value) > std::abs(jt->value)) {
+					*jt = h;
+				}
+			} else if (list.size() < kMaxReasons) {
+				list.push_back(h);
+			}
+		}
+		g_heard.erase(it);
 	}
 
 	// a_mode : 0 remplace, 1 ajoute a la valeur d'aujourd'hui (borne -100..100), 2 garde la plus forte
@@ -671,6 +828,7 @@ namespace
 			return out;
 		}
 		std::scoped_lock lock(g_lock);
+		MergeHeard(a_actor, a_now);  // 0.14.98
 		const auto it = g_reasons.find(a_actor->GetFormID());
 		if (it == g_reasons.end()) {
 			return out;
@@ -694,6 +852,7 @@ namespace
 		}
 		std::vector<std::pair<float, const Reason*>> live;
 		std::scoped_lock lock(g_lock);
+		MergeHeard(a_actor, a_now);  // 0.14.98
 		const auto it = g_reasons.find(a_actor->GetFormID());
 		if (it == g_reasons.end()) {
 			return out;
@@ -716,6 +875,362 @@ namespace
 			out.push_back(r->end > 0.0f ? static_cast<std::int32_t>(std::ceil((r->end - a_now) * 10.0f)) : -1);
 		}
 		return out;
+	}
+
+	// ---------------------------------------------------------------- 0.14.97 : ce que les PNJ voient (Relations V2, etape 6, lot 1)
+	// Sa demande : les crimes vus et les bonnes actions ; « pas surcharger ». Rien ne tourne en boucle : le jeu previent quand une
+	// statistique suivie change (TESTrackedStatsEvent : « Murders », « Assaults », « Items Stolen »...). A ce moment seulement, on regarde
+	// les acteurs deja charges autour du joueur (ProcessLists, 8 au plus, 2000 unites), et ceux qui le detectent sont des temoins.
+	// Mode Revised seulement (cle du joueur « rel.revised »), option MCM « Reactions to what people see » (cle « rel.noReact »).
+	// Jamais un enfant, un PNJ sans nom (base non unique), un mort, un ennemi.
+	// Raisons : 50 meurtre vu (affection, -30 a chaque fois, jusqu'a -60, 30 jours), 51 meme fait sur la confiance (-20, jusqu'a -40),
+	// 52 agression vue (-10, jusqu'a -30, 10 jours), 53 vol vu (-6, jusqu'a -20, 7 jours ; gardes x2 ; la Guilde des voleurs s'en moque),
+	// 55 une bonne action vue (+6, jusqu'a +20, 10 jours ; la Confrerie noire s'en moque).
+
+	float GameDays()
+	{
+		const auto cal = RE::Calendar::GetSingleton();
+		return cal ? cal->GetCurrentGameTime() : 0.0f;
+	}
+
+	// une raison qui s'ajoute a celle d'aujourd'hui, bornee (cap negatif pour une perte)
+	void AddBounded(RE::Actor* a_actor, std::int32_t a_type, std::int32_t a_axis, std::int32_t a_delta, std::int32_t a_cap, float a_days, float a_now)
+	{
+		std::int32_t v = ReasonValue(nullptr, a_actor, a_type, a_now) + a_delta;
+		if (a_cap < 0) {
+			v = (std::max)(v, a_cap);
+		} else {
+			v = (std::min)(v, a_cap);
+		}
+		AddReason(nullptr, a_actor, a_type, a_axis, v, a_days, true, 0, a_now);
+	}
+
+	bool InFaction(RE::Actor* a_actor, RE::FormID a_faction)
+	{
+		const auto f = RE::TESForm::LookupByID<RE::TESFaction>(a_faction);
+		return f && a_actor->IsInFaction(f);
+	}
+
+	// 0.14.98 : ce que a_who a vu ou vecu se sait chez ceux que le jeu lie a lui (ami et mieux, ou de la famille : un type d'association)
+	void SpreadFrom(RE::Actor* a_who, std::int32_t a_type, std::int32_t a_axis, std::int32_t a_value, float a_days, float a_now,
+		const std::vector<RE::FormID>& a_skipBases)
+	{
+		const auto base = a_who ? a_who->GetActorBase() : nullptr;
+		if (!base || !base->relationships) {
+			return;
+		}
+		int told = 0;
+		for (const auto rel : *base->relationships) {
+			if (!rel || told >= 6) {
+				continue;
+			}
+			const auto level = rel->level.get();
+			const bool close = level == RE::BGSRelationship::RELATIONSHIP_LEVEL::kLover || level == RE::BGSRelationship::RELATIONSHIP_LEVEL::kAlly ||
+			                   level == RE::BGSRelationship::RELATIONSHIP_LEVEL::kConfidant || level == RE::BGSRelationship::RELATIONSHIP_LEVEL::kFriend;
+			if (!close && !rel->assocType) {
+				continue;
+			}
+			RE::TESNPC* other = rel->npc1 == base ? rel->npc2 : rel->npc1;
+			if (!other || other == base || (other->race && other->race->IsChildRace()) || std::find(a_skipBases.begin(), a_skipBases.end(), other->GetFormID()) != a_skipBases.end()) {
+				continue;
+			}
+			Reason r;
+			r.type = static_cast<std::uint16_t>(a_type);
+			r.axis = static_cast<std::uint8_t>(a_axis);
+			r.fade = true;
+			r.value = static_cast<std::int16_t>(std::clamp(a_value, -100, 100));
+			r.start = a_now;
+			r.end = a_now + a_days;
+			std::scoped_lock lock(g_lock);
+			auto& list = g_heard[other->GetFormID()];
+			const auto it = std::find_if(list.begin(), list.end(), [a_type](const Reason& x) { return x.type == a_type; });
+			if (it != list.end()) {
+				if (std::abs(r.value) >= std::abs(it->value)) {
+					*it = r;
+				}
+			} else if (list.size() < 8) {
+				list.push_back(r);
+			}
+			++told;
+		}
+	}
+
+	// Papyrus (AML_Arc) : ce qui est arrive a cette personne se sait chez ses proches
+	void SpreadWord(RE::StaticFunctionTag*, RE::Actor* a_actor, std::int32_t a_type, std::int32_t a_axis, std::int32_t a_value, float a_days, float a_now)
+	{
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		if (!a_actor || !player || GetValue(nullptr, player, "rel.noWord", 0.0f) == 1.0f) {
+			return;
+		}
+		SpreadFrom(a_actor, a_type, a_axis, a_value, a_days, a_now, {});
+	}
+
+	// ce que les gens autour ont vu : kind 1 meurtre, 2 agression, 3 vol, 4 bonne action, 5 dragon, 6 quete daedrique (fil principal)
+	void SeeAct(int kind, const std::string& stat)
+	{
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			if (!player || GetValue(nullptr, player, "rel.revised", 0.0f) != 1.0f || GetValue(nullptr, player, "rel.noReact", 0.0f) == 1.0f) {
+				logger::info("temoins : {} ({}) ignore (mode Classic ou option Reactions coupee)", stat, kind);
+				return;
+			}
+			const auto lists = RE::ProcessLists::GetSingleton();
+			if (!lists) {
+				return;
+			}
+			const float now = GameDays();
+			const bool word = GetValue(nullptr, player, "rel.noWord", 0.0f) != 1.0f;  // 0.14.98, MCM "Word gets around"
+			int seen = 0;
+			std::string first;
+			std::vector<RE::Actor*> witnesses;
+			std::vector<RE::FormID> witnessBases;
+			// 0.14.100 : un crime rend ses temoins hostiles avant que le jeu ne compte la statistique ; pour un meurtre, une agression
+			// ou un vol, l'hostilite n'ecarte donc plus personne (tuer un ennemi n'est pas un meurtre pour le jeu : rien a craindre).
+			const bool crime = kind == 1 || kind == 2 || kind == 3;
+			int nearby = 0, noName = 0, hostile = 0, blind = 0;  // pour le journal : pourquoi les gens proches ne comptent pas
+			for (auto& handle : lists->highActorHandles) {
+				if (seen >= 8) {
+					break;
+				}
+				const auto ptr = handle.get();
+				RE::Actor* a = ptr.get();
+				if (!a || a == player || a->IsDead() || a->IsChild() || !a->Is3DLoaded()) {
+					continue;
+				}
+				const float maxDist = kind == 6 ? 4000.0f : 2000.0f;
+				if (a->GetPosition().GetDistance(player->GetPosition()) > maxDist) {
+					continue;
+				}
+				++nearby;
+				const auto base = a->GetActorBase();
+				if (!base || !base->IsUnique()) {
+					++noName;
+					continue;
+				}
+				if (!crime && a->IsHostileToActor(player)) {
+					++hostile;
+					continue;
+				}
+				if (kind != 6 && a->RequestDetectionLevel(player) <= 0) {
+					++blind;
+					continue;
+				}
+				const bool guard = a->IsGuard();
+				if (kind == 1) {
+					if (InFaction(a, 0x1BDB3)) {  // DarkBrotherhoodFaction
+						continue;
+					}
+					AddBounded(a, 50, 0, -30, -60, 30.0f, now);
+					AddBounded(a, 51, 2, -20, -40, 30.0f, now);
+				} else if (kind == 2) {
+					AddBounded(a, 52, 0, -10, -30, 10.0f, now);
+				} else if (kind == 3) {
+					if (InFaction(a, 0x29DA9)) {  // ThievesGuildFaction
+						continue;
+					}
+					AddBounded(a, 53, 0, guard ? -12 : -6, -20, 7.0f, now);
+				} else if (kind == 4) {
+					if (InFaction(a, 0x1BDB3)) {
+						continue;
+					}
+					AddBounded(a, 55, 0, 6, 20, 10.0f, now);
+				} else if (kind == 5) {
+					AddBounded(a, 56, 3, 10, 30, 30.0f, now);  // respect
+				} else {
+					if (!InFaction(a, 0x5159A) && !InFaction(a, 0xB3292)) {  // JobPriestFaction, VigilantOfStendarrFaction
+						continue;
+					}
+					AddBounded(a, 57, 3, -15, -30, 30.0f, now);
+					AddBounded(a, 58, 0, -10, -20, 30.0f, now);
+				}
+				witnesses.push_back(a);
+				if (const auto wb = a->GetActorBase()) {
+					witnessBases.push_back(wb->GetFormID());
+				}
+				++seen;
+				// la notification nomme quelqu'un que Bonds connait deja (des valeurs gardees pour lui)
+				if (first.empty()) {
+					std::scoped_lock lock(g_lock);
+					if (g_data.contains(a->GetFormID())) {
+						first = a->GetDisplayFullName() ? a->GetDisplayFullName() : "";
+					}
+				}
+			}
+			// 0.14.98 : le bouche a oreille, pour les faits qui comptent (un meurtre, une bonne action, un dragon), plus faible
+			if (word && (kind == 1 || kind == 4 || kind == 5)) {
+				for (const auto w : witnesses) {
+					if (kind == 1) {
+						SpreadFrom(w, 60, 0, -12, 20.0f, now, witnessBases);
+					} else if (kind == 4) {
+						SpreadFrom(w, 61, 0, 3, 10.0f, now, witnessBases);
+					} else {
+						SpreadFrom(w, 62, 3, 5, 30.0f, now, witnessBases);
+					}
+				}
+			}
+			// 0.14.100 : une ligne a chaque fois, meme sans temoin, pour savoir si le jeu envoie bien la statistique
+			logger::info("temoins : {} ({}) : {} proche(s), {} sans nom, {} hostile(s), {} ne te voyaient pas, {} temoin(s)", stat, kind, nearby, noName,
+				hostile, blind, seen);
+			if (seen > 0) {
+				if (!first.empty()) {
+					const std::string text = kind == 4 ? first + " saw you help." : (kind == 5 ? first + " saw you slay the dragon." : first + " saw what you did.");
+					RE::SendHUDMessage::ShowHUDMessage(text.c_str());
+				}
+			}
+		}
+	}
+
+	// les faits que le jeu annonce par ses statistiques suivies (vu en jeu le 30/11 : dragons ; faveurs avant)
+	class WitnessSink : public RE::BSTEventSink<RE::TESTrackedStatsEvent>
+	{
+	public:
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESTrackedStatsEvent* a_event, RE::BSTEventSource<RE::TESTrackedStatsEvent>*) override
+		{
+			if (!a_event) {
+				return RE::BSEventNotifyControl::kContinue;
+			}
+			const std::string stat = a_event->stat.c_str() ? a_event->stat.c_str() : "";
+			int kind = 0;
+			if (stat == "Misc Objectives Completed") {
+				kind = 4;  // les petites quetes du jeu : les faveurs rendues aux gens
+			} else if (stat == "Dragon Souls Collected") {
+				kind = 5;  // 0.14.98 : un dragon tue devant eux
+			} else if (stat == "Daedric Quests Completed") {
+				kind = 6;  // 0.14.98 : seuls les pretres et les Vigilants s'en offusquent
+			} else if (stat == "Murders" || stat == "Assaults" || stat == "Items Stolen" || stat == "Pockets Picked" || stat == "Horses Stolen") {
+				// 0.14.101 : le 30/11, un meurtre n'a rien envoye ici ; les crimes passent par CrimeWatch. Si cela arrive quand meme, on le note.
+				logger::info("temoins : statistique {} recue (comptee par les crimes, pas ici)", stat);
+			}
+			if (kind != 0) {
+				SeeAct(kind, stat);
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+	WitnessSink g_witnessSink;
+
+	// ---------------------------------------------------------------- 0.14.101 : les crimes, par le compteur du joueur
+	// Le jeu n'envoie pas « Murders » par TESTrackedStatsEvent (journal du 30/11 : un meurtre, aucune ligne). Il tient en revanche, sur le
+	// joueur, le nombre de ses crimes par sorte (crimeCounts : vol, vol a la tire, intrusion, agression, meurtre...), mis a jour quand un
+	// temoin signale le crime. Rien ne tourne en boucle : quand le joueur frappe quelqu'un, tue quelqu'un ou prend un objet, on relit ce
+	// compteur une fois, une seconde et demie plus tard (le temps que le crime soit signale), et seulement si aucune relecture n'attend deja.
+	std::uint32_t   g_crimeSeen[RE::PackageNS::CRIME_TYPES::kTotal] = {};
+	bool            g_crimeKnown = false;
+	std::atomic_int g_crimeChecks{ 0 };  // relectures encore a faire (2 au plus : une tout de suite, une un peu plus tard)
+
+	bool ReadCrimes(std::uint32_t (&a_out)[RE::PackageNS::CRIME_TYPES::kTotal])
+	{
+		const auto player = RE::PlayerCharacter::GetSingleton();
+		if (!player) {
+			return false;
+		}
+		const auto& info = player->GetInfoRuntimeData();
+		for (int i = 0; i < RE::PackageNS::CRIME_TYPES::kTotal; ++i) {
+			a_out[i] = info.crimeCounts[i];
+		}
+		return true;
+	}
+
+	// au chargement d'une partie : le point de depart, pour ne pas compter les vieux crimes
+	void ResetCrimes()
+	{
+		g_crimeKnown = ReadCrimes(g_crimeSeen);
+		if (g_crimeKnown) {
+			logger::info("temoins : crimes du joueur au chargement : vol {}, vol a la tire {}, agression {}, meurtre {}", g_crimeSeen[0], g_crimeSeen[1],
+				g_crimeSeen[3], g_crimeSeen[4]);
+		}
+	}
+
+	void CheckCrimes(const char* a_why)
+	{
+		std::uint32_t now[RE::PackageNS::CRIME_TYPES::kTotal] = {};
+		if (!ReadCrimes(now)) {
+			return;
+		}
+		if (!g_crimeKnown) {
+			std::copy(std::begin(now), std::end(now), std::begin(g_crimeSeen));
+			g_crimeKnown = true;
+			return;
+		}
+		const auto grew = [&](int i) { return now[i] > g_crimeSeen[i]; };
+		const bool murder = grew(RE::PackageNS::CRIME_TYPES::kMurder);
+		const bool attack = grew(RE::PackageNS::CRIME_TYPES::kAttack);
+		const bool steal = grew(RE::PackageNS::CRIME_TYPES::kSteal) || grew(RE::PackageNS::CRIME_TYPES::kPickpocket);
+		if (murder || attack || steal) {
+			logger::info("temoins : crime signale apres {} : vol {} -> {}, vol a la tire {} -> {}, agression {} -> {}, meurtre {} -> {}", a_why,
+				g_crimeSeen[0], now[0], g_crimeSeen[1], now[1], g_crimeSeen[3], now[3], g_crimeSeen[4], now[4]);
+		}
+		std::copy(std::begin(now), std::end(now), std::begin(g_crimeSeen));
+		// un meurtre commence souvent par des coups : seul le plus grave compte
+		if (murder) {
+			SeeAct(1, "Murder");
+		} else if (attack) {
+			SeeAct(2, "Assault");
+		}
+		if (steal) {
+			SeeAct(3, "Theft");
+		}
+	}
+
+	// relire le compteur un peu plus tard, depuis le fil principal ; jamais plus de deux relectures en attente
+	void QueueCrimeCheck(const char* a_why)
+	{
+		if (g_crimeChecks.load() >= 2) {
+			return;
+		}
+		g_crimeChecks.fetch_add(1);
+		std::thread([a_why]() {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+			SKSE::GetTaskInterface()->AddTask([a_why]() {
+				g_crimeChecks.fetch_sub(1);
+				CheckCrimes(a_why);
+			});
+		}).detach();
+	}
+
+	class CrimeWatch :
+		public RE::BSTEventSink<RE::TESHitEvent>,
+		public RE::BSTEventSink<RE::TESDeathEvent>,
+		public RE::BSTEventSink<RE::TESContainerChangedEvent>
+	{
+	public:
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESHitEvent* a_event, RE::BSTEventSource<RE::TESHitEvent>*) override
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			if (a_event && player && a_event->cause.get() == player && a_event->target && a_event->target.get() != player &&
+				a_event->target->GetFormType() == RE::FormType::ActorCharacter) {
+				QueueCrimeCheck("un coup");
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESDeathEvent* a_event, RE::BSTEventSource<RE::TESDeathEvent>*) override
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			if (a_event && a_event->dead && player && a_event->actorKiller.get() == player) {
+				QueueCrimeCheck("une mort");
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+		RE::BSEventNotifyControl ProcessEvent(const RE::TESContainerChangedEvent* a_event, RE::BSTEventSource<RE::TESContainerChangedEvent>*) override
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			if (a_event && player && a_event->newContainer == player->GetFormID()) {
+				QueueCrimeCheck("un objet pris");
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
+	CrimeWatch g_crimeWatch;
+
+	void RegisterWitness()
+	{
+		if (const auto holder = RE::ScriptEventSourceHolder::GetSingleton()) {
+			holder->AddEventSink<RE::TESTrackedStatsEvent>(&g_witnessSink);
+			holder->AddEventSink<RE::TESHitEvent>(&g_crimeWatch);
+			holder->AddEventSink<RE::TESDeathEvent>(&g_crimeWatch);
+			holder->AddEventSink<RE::TESContainerChangedEvent>(&g_crimeWatch);
+			logger::info("temoins : a l'ecoute des statistiques du jeu et des crimes du joueur (0.14.101)");
+		}
 	}
 
 	std::int32_t ReasonCount(RE::StaticFunctionTag*, RE::Actor* a_actor)
@@ -974,6 +1489,12 @@ namespace
 	}
 
 	// le plugin qui a cree cette piece ("" sans piece)
+	// 0.14.171: the flag Papyrus can set (Cell.SetPublic) but not read: AMLF_Guide gives it back as it was
+	bool CellPublic(RE::StaticFunctionTag*, RE::TESObjectCELL* a_cell)
+	{
+		return !a_cell || a_cell->cellFlags.any(RE::TESObjectCELL::Flag::kPublicArea);
+	}
+
 	RE::BSFixedString CellPlugin(RE::StaticFunctionTag*, RE::TESObjectCELL* a_cell)
 	{
 		const auto file = a_cell ? a_cell->GetFile(0) : nullptr;
@@ -1208,7 +1729,7 @@ namespace
 	// what Papyrus knew of the person (Snapshot): the same order in AML_Interact.NativeSnapshot
 	enum SnapInt { kFriend, kRomance, kAccessBonus, kSpeechSkill, kRenown, kNpcSpeech, kMood, kRep, kTrust, kAdmire, kSpeech, kRomantic, kWed,
 		kLike, kDislike, kGold, kBaseId, kCanRomance, kGrownChild, kIsFollower, kCanSettle, kHasHome, kSpouse, kHurt, kMeanOn, kInterior, kLover,
-		kAtPost, kSlotTaken, kInfamous, kPregnancyMod, kRelRank4, kHim, kSnapInts };
+		kAtPost, kSlotTaken, kInfamous, kPregnancyMod, kRelRank4, kHim, kOutdoorOk, kSnapInts };  // 0.14.165: kOutdoorOk
 
 	struct Prepared
 	{
@@ -1323,7 +1844,11 @@ namespace
 			const int place = TI("Context", i);
 			if (place >= 0 && !ctxOn(place)) return "only at an inn.";
 			if (i < static_cast<int>(Favor.size()) && !Favor[i].empty()) return Favor[i];
-			if (TB("NeedsInterior", i) && !S[kInterior]) return "somewhere more private, perhaps.";
+			// 0.14.165: the nights (36, 37) outdoors too between lovers when nobody is near (AML_Interact.PrivateHere); moving in (39) stays indoors
+			// 0.14.166: for the nights, kOutdoorOk says it all (indoors: your home or theirs, or nobody near; outdoors: lovers, nobody near)
+			if (i == 36 || i == 37) {
+				if (!S[kOutdoorOk]) return "somewhere more private, perhaps.";
+			} else if (TB("NeedsInterior", i) && !S[kInterior]) return "somewhere more private, perhaps.";
 			if (S[kGold] < TI("Gold", i)) return "you need " + std::to_string(TI("Gold", i)) + " gold.";
 			if (!hasAccess(i)) return "not close enough yet (" + accessName(i) + " needed).";
 			if (TI("Breakup", i) > 0 && (S[kSpouse] || S[kRelRank4])) return "you are married: see Married Life to end your marriage.";
@@ -1469,6 +1994,7 @@ namespace
 		a_vm->RegisterFunction("CellOwnLocation", "AML_Native", CellOwnLocation);
 		a_vm->RegisterFunction("SetCellLocation", "AML_Native", SetCellLocation);
 		a_vm->RegisterFunction("CellPlugin", "AML_Native", CellPlugin);
+		a_vm->RegisterFunction("CellPublic", "AML_Native", CellPublic);                    // 0.14.171
 		a_vm->RegisterFunction("SetParentLocation", "AML_Native", SetParentLocation);
 		a_vm->RegisterFunction("SetLocationName", "AML_Native", SetLocationName);
 		a_vm->RegisterFunction("HouseRooms", "AML_Native", HouseRooms);
@@ -1484,6 +2010,7 @@ namespace
 		a_vm->RegisterFunction("Opinion", "AML_Native", Opinion, true);
 		a_vm->RegisterFunction("TopReasons", "AML_Native", TopReasons, true);
 		a_vm->RegisterFunction("ReasonCount", "AML_Native", ReasonCount, true);
+		a_vm->RegisterFunction("SpreadWord", "AML_Native", SpreadWord);  // 0.14.98 (reads the game's relationships: main thread)
 		a_vm->RegisterFunction("SetRoll", "AML_Native", SetRoll, true);
 		a_vm->RegisterFunction("GetRoll", "AML_Native", GetRoll, true);
 		a_vm->RegisterFunction("UIReady", "AML_Native", UIReady);
@@ -1541,6 +2068,52 @@ namespace
 			}
 		}
 		logger::info("sauvegarde : raisons de {} PNJ", g_reasons.size());
+		// HEAR v1 : comme RSNS, par base (TESNPC) : ce qui a ete entendu dire et pas encore vu
+		if (!a_intfc->OpenRecord(kHeardRecord, kHeardVersion)) {
+			logger::error("sauvegarde : impossible d'ouvrir l'enregistrement du bouche a oreille");
+			return;
+		}
+		a_intfc->WriteRecordData(static_cast<std::uint32_t>(g_heard.size()));
+		for (const auto& [formId, list] : g_heard) {
+			a_intfc->WriteRecordData(formId);
+			a_intfc->WriteRecordData(static_cast<std::uint32_t>(list.size()));
+			for (const auto& r : list) {
+				a_intfc->WriteRecordData(r.type);
+				a_intfc->WriteRecordData(r.axis);
+				a_intfc->WriteRecordData(static_cast<std::uint8_t>(r.fade ? 1 : 0));
+				a_intfc->WriteRecordData(r.value);
+				a_intfc->WriteRecordData(r.start);
+				a_intfc->WriteRecordData(r.end);
+			}
+		}
+	}
+
+	void LoadReasonsInto(SKSE::SerializationInterface* a_intfc, std::unordered_map<RE::FormID, std::vector<Reason>>& a_into, std::size_t a_max)
+	{
+		std::uint32_t actors = 0;
+		a_intfc->ReadRecordData(actors);
+		for (std::uint32_t i = 0; i < actors; ++i) {
+			RE::FormID oldId = 0, newId = 0;
+			std::uint32_t count = 0;
+			a_intfc->ReadRecordData(oldId);
+			a_intfc->ReadRecordData(count);
+			const bool keep = a_intfc->ResolveFormID(oldId, newId);
+			for (std::uint32_t j = 0; j < count; ++j) {
+				Reason r;
+				std::uint8_t fade = 0;
+				a_intfc->ReadRecordData(r.type);
+				a_intfc->ReadRecordData(r.axis);
+				a_intfc->ReadRecordData(fade);
+				a_intfc->ReadRecordData(r.value);
+				a_intfc->ReadRecordData(r.start);
+				a_intfc->ReadRecordData(r.end);
+				r.fade = fade != 0;
+				r.axis &= 3;
+				if (keep && a_into[newId].size() < a_max) {
+					a_into[newId].push_back(r);
+				}
+			}
+		}
 	}
 
 	void LoadReasons(SKSE::SerializationInterface* a_intfc)
@@ -1576,10 +2149,15 @@ namespace
 		std::scoped_lock lock(g_lock);
 		g_data.clear();
 		g_reasons.clear();
+		g_heard.clear();
 		std::uint32_t type, version, length;
 		while (a_intfc->GetNextRecordInfo(type, version, length)) {
 			if (type == kReasonRecord && version == kReasonVersion) {
 				LoadReasons(a_intfc);
+				continue;
+			}
+			if (type == kHeardRecord && version == kHeardVersion) {  // 0.14.98
+				LoadReasonsInto(a_intfc, g_heard, 8);
 				continue;
 			}
 			if (type != kRecord || version != kVersion) {
@@ -1616,6 +2194,7 @@ namespace
 		std::scoped_lock lock(g_lock);
 		g_data.clear();
 		g_reasons.clear();
+		g_heard.clear();
 	}
 }
 
@@ -1625,6 +2204,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	logger::info("BondsOfSkyrim charge");
 	SKSE::GetPapyrusInterface()->Register(RegisterFunctions);
 	SKSE::GetMessagingInterface()->RegisterListener(OnMessage);
+	SKSE::GetMessagingInterface()->RegisterListener(kNativePlugin, OnNativeMessage);  // 0.14.102 : le menu Scaleform
 	const auto ser = SKSE::GetSerializationInterface();
 	ser->SetUniqueID(kUniqueId);
 	ser->SetSaveCallback(OnSave);
